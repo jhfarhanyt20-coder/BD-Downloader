@@ -78,6 +78,8 @@ jobs:
           python release_tools.py manifest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item VibeDownloader_Installer.exe dist/release/VibeDownloader_Installer.exe
+          # the same installer under its BD name: what people download from the website
+          Copy-Item VibeDownloader_Installer.exe dist/release/BD-Downloader-Setup.exe
           Copy-Item SHA256SUMS.txt dist/release/SHA256SUMS.txt
 
       - name: Upload installer and verification files
@@ -86,6 +88,7 @@ jobs:
           name: VibeDownloader-Windows-x64-Installer
           path: |
             dist/release/VibeDownloader_Installer.exe
+            dist/release/BD-Downloader-Setup.exe
             dist/release/SHA256SUMS.txt
             dist/release/RELEASE_NOTES.md
             dist/release/SMOKE_TEST_REPORT.json
@@ -127,8 +130,8 @@ jobs:
             gh release edit "$RELEASE_TAG" --notes-file release/RELEASE_NOTES.md
           else
             gh release create "$RELEASE_TAG" --verify-tag --draft \
-              --title "VibeDownloader $RELEASE_TAG" --notes-file release/RELEASE_NOTES.md
+              --title "BD Downloader $RELEASE_TAG" --notes-file release/RELEASE_NOTES.md
           fi
           gh release upload "$RELEASE_TAG" \
-            release/VibeDownloader_Installer.exe release/SHA256SUMS.txt --clobber
+            release/VibeDownloader_Installer.exe release/BD-Downloader-Setup.exe release/SHA256SUMS.txt --clobber
           gh release edit "$RELEASE_TAG" --draft=false --latest
