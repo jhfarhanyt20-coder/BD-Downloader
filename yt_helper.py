@@ -6,6 +6,7 @@ Twitter/X, SoundCloud and ~1800 other sites. It is shipped with the app as
 yt-dlp.exe; if it is missing we also look for a pip-installed one.
 """
 
+import hashlib
 import os
 import queue
 import re
@@ -99,12 +100,22 @@ def child_env():
 
 # ------------------------------------------------------------------- yt-dlp
 def find_ytdlp():
+    """The newest yt-dlp we have: the one installed with the app, or a newer one
+    an update saved in the user's data folder (Program Files is read-only for a
+    normal user)."""
     names = ["yt-dlp.exe", "yt-dlp"] if os.name == "nt" else ["yt-dlp"]
-    for folder in (installed_dir(), app_data_dir(), resource_dir()):
+    found = []
+    for rank, folder in enumerate((installed_dir(), app_data_dir(), resource_dir())):
         for name in names:
             candidate = os.path.join(folder, name)
             if os.path.isfile(candidate):
-                return candidate
+                try:
+                    found.append((os.path.getmtime(candidate), -rank, candidate))
+                except OSError:
+                    pass
+                break
+    if found:
+        return max(found)[2]
     return shutil.which("yt-dlp")
 
 
@@ -162,29 +173,78 @@ def ytdlp_version(path=None):
     return version
 
 
+YTDLP_RELEASES = "https://github.com/yt-dlp/yt-dlp/releases"
+
+
+def latest_ytdlp_version():
+    """Newest yt-dlp release, read from the normal release page redirect (not the
+    GitHub API, which allows only 60 checks an hour per network). '' if unknown."""
+    try:
+        resp = requests.get(YTDLP_RELEASES + "/latest", allow_redirects=False,
+                            timeout=(10, 20), headers={"User-Agent": "BD-Downloader"})
+        resp.close()
+    except Exception:                            # noqa: BLE001
+        return ""
+    match = re.search(r"/releases/tag/([^/?#]+)", resp.headers.get("Location", ""))
+    return match.group(1) if match else ""
+
+
+def _friendly_update_error(text):
+    low = (text or "").lower()
+    if "rate limit" in low or "http error 403" in low:
+        return ("GitHub is limiting update checks right now. Try again in about an "
+                "hour.")
+    if "permission" in low or "access is denied" in low:
+        return "No permission to replace yt-dlp in the app folder."
+    if "getaddrinfo" in low or "urlopen error" in low or "timed out" in low:
+        return "No internet connection to GitHub."
+    return (text or "yt-dlp update failed").splitlines()[-1][:200]
+
+
 def update_ytdlp(progress_cb=None):
+    """Update yt-dlp. Returns (ok, message).
+
+    yt-dlp's own "-U" asks the GitHub API, which refuses after 60 checks an hour
+    ("HTTP Error 403: rate limit exceeded"). Then we read the latest version from
+    the release page instead: if it is the one we have, yt-dlp is up to date;
+    otherwise the official build is downloaded and checked against its SHA-256."""
     path = ensure_ytdlp()
     if not path:
         return False, "yt-dlp is not installed"
+    if progress_cb:
+        progress_cb("Updating yt-dlp...")
+    current = ytdlp_version(path)
+    text = ""
     try:
-        if progress_cb:
-            progress_cb("Updating yt-dlp...")
         result = subprocess.run(
             [path, "-U"], capture_output=True, text=True, timeout=180,
             creationflags=CREATE_NO_WINDOW, env=child_env(),
         )
         text = ((result.stdout or "") + (result.stderr or "")).strip()
-        return result.returncode == 0, (text.splitlines()[-1] if text else "")
+        if result.returncode == 0:
+            return True, (text.splitlines()[-1] if text else "yt-dlp is up to date")
     except Exception as exc:                     # noqa: BLE001
-        return False, str(exc)
+        text = str(exc)
+    latest = latest_ytdlp_version()
+    if latest and current and latest == current:
+        return True, f"yt-dlp is up to date ({current})"
+    if not latest:
+        return False, _friendly_update_error(text)
+    ok, message = update_ytdlp_secure(progress_cb)
+    if ok:
+        return True, f"yt-dlp updated to {ytdlp_version() or latest}"
+    return False, _friendly_update_error(message or text)
 
 
 def update_ytdlp_secure(progress_cb=None):
     """Download the official yt-dlp Windows build, verify it, replace with rollback."""
     target = ensure_ytdlp() or os.path.join(installed_dir(), "yt-dlp.exe")
+    if not _writable(os.path.dirname(target)):
+        # Program Files: keep the update in the user's own data folder instead
+        target = os.path.join(app_data_dir(), "yt-dlp.exe")
     backup = target + ".bak"
     temp = target + ".new"
-    url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+    url = YTDLP_RELEASES + "/latest/download/yt-dlp.exe"
     try:
         if os.path.isfile(target):
             try:
@@ -211,6 +271,15 @@ def update_ytdlp_secure(progress_cb=None):
         with open(temp, "rb") as handle:
             if handle.read(2) != b"MZ":
                 raise RuntimeError("Downloaded yt-dlp is not a valid Windows executable")
+        expected = _published_ytdlp_sha256()
+        if not expected:
+            raise RuntimeError("Could not read yt-dlp's official checksum")
+        digest = hashlib.sha256()
+        with open(temp, "rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(block)
+        if digest.hexdigest().lower() != expected:
+            raise RuntimeError("Downloaded yt-dlp does not match its official checksum")
         # replace
         try:
             os.replace(temp, target)
@@ -236,6 +305,32 @@ def update_ytdlp_secure(progress_cb=None):
         except OSError:
             pass
         return False, str(exc)
+
+
+def _writable(folder):
+    try:
+        probe = os.path.join(folder, ".bd-write-test")
+        with open(probe, "wb"):
+            pass
+        os.remove(probe)
+        return True
+    except OSError:
+        return False
+
+
+def _published_ytdlp_sha256():
+    """SHA-256 of yt-dlp.exe from the release's own SHA2-256SUMS file."""
+    try:
+        resp = requests.get(YTDLP_RELEASES + "/latest/download/SHA2-256SUMS",
+                            timeout=(10, 30), headers={"User-Agent": "BD-Downloader"})
+        resp.raise_for_status()
+    except Exception:                            # noqa: BLE001
+        return ""
+    for line in resp.text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].lstrip("*") == "yt-dlp.exe":
+            return parts[0].lower()
+    return ""
 
 
 # ------------------------------------------------------------------- ffmpeg

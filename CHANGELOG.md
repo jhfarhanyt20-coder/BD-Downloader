@@ -19,6 +19,11 @@
 - Clear messages instead of silent failures: login needed, captcha / robot check,
   DRM protection, not available in your country, expired link, live stream.
   Captchas, DRM and paywalls are never bypassed.
+- Options > Update yt-dlp no longer shows "HTTP Error 403: rate limit exceeded"
+  when GitHub limits update checks: the latest version is read from the release
+  page instead; an up-to-date yt-dlp says so, and a newer one is downloaded and
+  checked against yt-dlp's official SHA-256 (saved in your own data folder when
+  the app folder is read-only).
 
 ## 2.7.5 (2026-11-28)
 - Fixed: downloading several videos one after another could show "Complete"
