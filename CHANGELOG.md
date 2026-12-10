@@ -1,5 +1,25 @@
 # CHANGELOG — BD Downloader (formerly VibeDownloader)
 
+## Unreleased
+- New download engine for links that redirect: every redirect (301/302/303/307/308,
+  relative links, http <-> https) is followed with the cookies each step sets, and
+  all connections then use the real file link directly.
+- Download pages work: "your download starts in 5 seconds" pages, meta refresh,
+  script redirects, "download anyway" confirmation pages and the page's own
+  Download link. Pages that need JavaScript can be read by the Edge/Chrome already
+  on the PC (hidden; Options can turn this off). Nothing extra is installed.
+- Expired CDN links are renewed automatically while downloading.
+- Better file names: RFC 5987 names in any language, names in the link itself
+  (?filename=..., S3 links) and raw UTF-8 names.
+- A dropped connection reconnects and continues from the last byte; a file the
+  site publishes a checksum for (Digest / x-goog-hash) is checked when it finishes.
+- Videos: when yt-dlp cannot get a stream, BD Downloader's own HLS (m3u8, also
+  AES-128) and DASH engine downloads it with several connections and joins it with
+  FFmpeg.
+- Clear messages instead of silent failures: login needed, captcha / robot check,
+  DRM protection, not available in your country, expired link, live stream.
+  Captchas, DRM and paywalls are never bypassed.
+
 ## 2.7.5 (2026-11-28)
 - Fixed: downloading several videos one after another could show "Complete"
   while the folder only had the first video. The browser button sometimes sent

@@ -115,7 +115,7 @@ if errorlevel 1 goto :fail
 if errorlevel 1 goto :fail
 "%PY_EXE%" -m pip install -r requirements-build.txt
 if errorlevel 1 goto :fail
-"%PY_EXE%" -m py_compile main.py app_info.py app_updater.py update_dialog.py bundle_self_test.py release_tools.py downloader.py yt_helper.py prepare_build.py
+"%PY_EXE%" -m py_compile main.py app_info.py app_updater.py update_dialog.py bundle_self_test.py release_tools.py downloader.py link_resolver.py browser_resolver.py stream_engine.py yt_helper.py prepare_build.py
 if errorlevel 1 goto :fail
 "%PY_EXE%" -m unittest discover -s tests -v
 if errorlevel 1 goto :fail

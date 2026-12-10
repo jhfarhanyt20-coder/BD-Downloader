@@ -63,6 +63,17 @@ Checksum build অনুযায়ী বদলায়, তাই source Git-এ t
 
 Release notes: `dist\release\RELEASE_NOTES.md`। চলমান পুরোনো `dist\VibeDownloader.exe` build দ্বারা overwrite হবে না।
 
+## নিরাপদ baseline branch
+
+GitHub-এ `baseline-2.7.5` branch আছে — এটি ঠিক `v2.7.5` tag-এর commit (`7595223`)। নতুন কাজ ভুল হলে এখান থেকে আবার শুরু করা যাবে:
+
+```powershell
+git fetch origin
+git switch -c new-work origin/baseline-2.7.5
+```
+
+এই branch-এ সরাসরি commit বা force-push করবেন না; tag `v2.7.5`-ও সরানো/মোছা যাবে না। Branch push-এ কোনো release তৈরি হয় না (release শুধু `v*` tag push-এ)।
+
 ## নিরাপত্তা ও সীমাবদ্ধতা
 
 - Updater শুধু এই repository-এর exact installer asset এবং trusted GitHub HTTPS/CDN redirects গ্রহণ করে।

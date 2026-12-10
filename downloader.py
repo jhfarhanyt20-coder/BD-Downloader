@@ -13,7 +13,11 @@ import re
 import threading
 import time
 
+import hashlib
+
 import requests
+
+import link_resolver as lr
 
 CHUNK_SIZE = 512 * 1024                  # fewer Python writes / progress callbacks
 MIN_PARALLEL_SIZE = 1024 * 1024          # below 1 MB parallel is pointless
@@ -58,8 +62,8 @@ class RateLimiter:
         # sleep outside the lock so set_limit() can react instantly
         if behind > 0:
             time.sleep(sleep_for)
-USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-              "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+USER_AGENT = lr.USER_AGENT
+SINGLE_RETRIES = 6                       # reconnects of a one-connection download
 
 # Return values of run()
 COMPLETED = "completed"
@@ -70,6 +74,8 @@ ERROR = "error"
 
 def friendly_error(exc):
     """Turn a requests exception into something a human can read."""
+    if isinstance(exc, lr.LinkError):
+        return exc.message
     text = str(exc)
     low = text.lower()
     if "403" in text:
@@ -109,8 +115,10 @@ class Segment:
 
 class MultiConnectionDownloader:
     def __init__(self, url, save_path, connections=8, headers=None, on_progress=None,
-                 rate_limiter=None, on_segments=None, dynamic=True):
-        self.url = url
+                 rate_limiter=None, on_segments=None, dynamic=True,
+                 allow_browser=False, resolve_links=True):
+        self.url = url                    # the link that serves the bytes (after redirects)
+        self.source_url = url             # the link we were given (state file identity)
         self.save_path = save_path
         self.part_path = save_path + ".part"
         self.state_path = save_path + ".vibe.json"
@@ -129,6 +137,16 @@ class MultiConnectionDownloader:
         self.etag = ""
         self._probe_etag = ""
         self.error = ""
+        self.error_kind = ""
+        self.allow_browser = bool(allow_browser)
+        self.resolve_links = bool(resolve_links)
+        self.resolved = None              # link_resolver.Resolved of the last probe
+        self.referer = ""
+        self.digest = None                # (algorithm, hex) published by the server
+        self._session = None
+        self._refreshes = 0
+        self._refresh_lock = threading.Lock()
+        self._last_modified = ""
 
         self.stop_event = None
         self.pause_event = None
@@ -148,6 +166,11 @@ class MultiConnectionDownloader:
 
         try:
             self._probe()
+        except lr.LinkError as exc:
+            self.error_kind = exc.kind
+            if self.stop_event.is_set() or self.pause_event.is_set():
+                return self._result_when_interrupted()
+            return ERROR, exc.message
         except Exception as exc:                 # noqa: BLE001
             return ERROR, friendly_error(exc)
 
@@ -160,45 +183,87 @@ class MultiConnectionDownloader:
         return self._run_single()
 
     # ------------------------------------------------------------------ helpers
+    @property
+    def session(self):
+        """One HTTP session for the whole download: the cookies every redirect
+        sets stay with all connections, and connections are reused."""
+        if self._session is None:
+            self._session = lr.make_session(self.headers, self.source_url)
+        return self._session
+
     def _headers(self):
-        headers = {
-            "User-Agent": USER_AGENT,
-            "Accept": "*/*",
-            "Accept-Encoding": "identity",
-        }
-        headers.update(self.headers)
+        """Per-request headers (User-Agent, cookies... live in the session)."""
+        headers = {"Accept-Encoding": "identity"}
+        if self.referer:
+            headers["Referer"] = self.referer
         return headers
 
+    def _validator(self):
+        """If-Range value: a strong ETag, else Last-Modified."""
+        if self._probe_etag and not self._probe_etag.strip().startswith("W/"):
+            return self._probe_etag
+        return self._last_modified
+
     def _probe(self):
-        """Find out size + whether the server accepts byte ranges."""
+        """Follow redirects / landing pages to the real file, then read its size
+        and whether the server accepts byte ranges."""
+        if not self.resolve_links:
+            self._probe_plain()
+            return
+        result, _session = lr.resolve(self.source_url, self.headers, session=self.session,
+                                      allow_browser=self.allow_browser,
+                                      stop_event=self.stop_event)
+        self._apply_resolved(result)
+
+    def _apply_resolved(self, result):
+        self.resolved = result
+        self.url = result.url or self.source_url
+        self.referer = result.referer or self.referer
+        self.total_size = result.size
+        self.ranges_ok = bool(result.ranges and result.size)
+        self._probe_etag = result.etag
+        self._last_modified = result.last_modified
+        self.etag = result.etag or result.last_modified or ""
+        self.digest = result.digest
+        self._accept_ranges = result.headers.get("Accept-Ranges", "") if result.headers else ""
+        self._content_type = result.ctype
+
+    def _probe_plain(self):
         headers = self._headers()
         headers["Range"] = "bytes=0-0"
+        with self.session.get(self.url, headers=headers, stream=True,
+                              timeout=(15, 30), allow_redirects=True) as resp:
+            if resp.status_code >= 400:
+                raise lr.classify_http(resp.status_code, resp.url, "", resp.headers)
+            result = lr.Resolved()
+            lr._fill(result, resp)               # noqa: SLF001
+            self._apply_resolved(result)
 
-        with requests.get(self.url, headers=headers, stream=True,
-                          timeout=(15, 30), allow_redirects=True) as resp:
-            status = resp.status_code
-            if status == 206:
-                self.ranges_ok = True
-                content_range = resp.headers.get("Content-Range", "")
-                match = re.search(r"/\s*(\d+)\s*$", content_range)
-                if match:
-                    self.total_size = int(match.group(1))
-            elif status == 200:
-                self.total_size = int(resp.headers.get("Content-Length") or 0)
-                self.ranges_ok = ("bytes" in
-                                  resp.headers.get("Accept-Ranges", "").lower()
-                                  and self.total_size > 0)
-            elif status in (401, 403, 404, 410):
-                raise RuntimeError(f"HTTP {status}")
-            else:
-                # try a plain request as a last resort
-                self.ranges_ok = False
-
-            self._probe_etag = resp.headers.get("ETag", "")
-            self.etag = (self._probe_etag
-                         or resp.headers.get("Last-Modified") or "")
-            self._accept_ranges = resp.headers.get("Accept-Ranges", "")
-            self._content_type = resp.headers.get("Content-Type", "")
+    def _refresh_link(self, seen_url):
+        """A connection got 401/403/410: the CDN token behind the redirect may
+        have expired. Ask the original link again for a fresh one (twice max).
+        True when self.url changed."""
+        with self._refresh_lock:
+            if self.url != seen_url:
+                return True                      # another connection already refreshed
+            if self._refreshes >= 2 or self.source_url == self.url and not (
+                    self.resolved and self.resolved.via_page):
+                return False
+            self._refreshes += 1
+            try:
+                result, _session = lr.resolve(self.source_url, self.headers,
+                                              session=self.session,
+                                              allow_browser=False,
+                                              stop_event=self.stop_event)
+            except Exception:                    # noqa: BLE001
+                return False
+            if result.size and self.total_size and result.size != self.total_size:
+                return False                     # a different file now
+            if (self._probe_etag and result.etag
+                    and result.etag != self._probe_etag):
+                return False
+            self.url = result.url
+            return True
 
     # --------------------------------------------------------------- state file
     def _load_state(self):
@@ -210,7 +275,7 @@ class MultiConnectionDownloader:
         except Exception:                        # noqa: BLE001
             return None
 
-        if state.get("url") != self.url:
+        if state.get("url") not in (self.source_url, self.url):
             return None
         if int(state.get("size", -1)) != self.total_size:
             return None
@@ -222,7 +287,8 @@ class MultiConnectionDownloader:
         if not self.segments:
             return
         state = {
-            "url": self.url,
+            "url": self.source_url,
+            "final_url": self.url,
             "size": self.total_size,
             "etag": self.etag,
             "connections": len(self.segments),
@@ -247,8 +313,39 @@ class MultiConnectionDownloader:
             except OSError:
                 pass
 
+    def _verify_checksum(self):
+        """'' when the file matches the checksum the server published (or none)."""
+        if not self.digest or not os.path.exists(self.part_path):
+            return ""
+        algorithm, expected = self.digest
+        try:
+            digest = hashlib.new(algorithm)
+            with open(self.part_path, "rb") as handle:
+                for block in iter(lambda: handle.read(4 * 1024 * 1024), b""):
+                    if self._interrupted():
+                        return ""
+                    digest.update(block)
+        except (OSError, ValueError):
+            return ""
+        if digest.hexdigest().lower() != expected.lower():
+            return (f"The downloaded file is damaged: its {algorithm.upper()} checksum "
+                    "does not match the one the site published. Press Start to "
+                    "download it again.")
+        return ""
+
     def _finish(self):
-        """Move .part -> final file."""
+        """Check the checksum, then move .part -> final file."""
+        problem = self._verify_checksum()
+        if problem:
+            for path in (self.part_path,):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            self._delete_state()
+            self.downloaded = 0
+            self._notify(force=True)
+            return ERROR, problem
         try:
             if os.path.exists(self.part_path):
                 os.replace(self.part_path, self.save_path)
@@ -529,11 +626,14 @@ class MultiConnectionDownloader:
                 return
             headers = self._headers()
             headers["Range"] = f"bytes={start}-{requested_end}"
-            if self._probe_etag and not self._probe_etag.strip().startswith("W/"):
-                headers["If-Range"] = self._probe_etag
+            if self._validator():
+                headers["If-Range"] = self._validator()
+            url = self.url
             try:
-                with requests.get(self.url, headers=headers, stream=True,
-                                  timeout=(15, 30), allow_redirects=True) as resp:
+                with self.session.get(url, headers=headers, stream=True,
+                                      timeout=(15, 30), allow_redirects=True) as resp:
+                    if resp.status_code in (401, 403, 410) and self._refresh_link(url):
+                        continue                 # fresh CDN link: same range again
                     if resp.status_code != 206:
                         if resp.status_code in (200, 416):
                             # Range was ignored or rejected; the coordinator will
@@ -614,12 +714,13 @@ class MultiConnectionDownloader:
 
     # -------------------------------------------------------------------- single
     def _run_single(self):
+        """One connection. Reconnects after a dropped connection (with back-off)
+        and continues from the last byte when the server accepts ranges."""
         try:
             os.makedirs(os.path.dirname(self.part_path) or ".", exist_ok=True)
         except OSError as exc:
             return ERROR, friendly_error(exc)
 
-        offset = 0
         if os.path.exists(self.state_path):
             # The .part came from a multi-connection run: it is pre-allocated to the
             # full size with holes, so its length says nothing about progress.
@@ -629,36 +730,83 @@ class MultiConnectionDownloader:
             except OSError:
                 pass
             self._delete_state()
-        if os.path.exists(self.part_path) and self.total_size:
-            offset = min(os.path.getsize(self.part_path), self.total_size)
-        elif os.path.exists(self.part_path):
+
+        attempts = 0
+        last_error = ""
+        while True:
+            status, error, progressed = self._single_pass()
+            if status is not None:
+                return status, error
+            last_error = error
+            if self._interrupted():
+                return self._result_when_interrupted()
+            attempts = 0 if progressed else attempts + 1
+            if attempts >= SINGLE_RETRIES:
+                return ERROR, last_error or "Connection closed before the file finished"
+            delay = min(1.5 * (2 ** attempts), 20)
+            end = time.time() + delay
+            while time.time() < end:
+                if self._interrupted():
+                    return self._result_when_interrupted()
+                time.sleep(0.1)
+
+    def _single_pass(self):
+        """(status, error, progressed). status None = retry after a short wait."""
+        offset = 0
+        if os.path.exists(self.part_path):
             offset = os.path.getsize(self.part_path)
+            if self.total_size:
+                offset = min(offset, self.total_size)
 
         if self.total_size and offset >= self.total_size:
-            return self._finish()
+            status, error = self._finish()
+            return status, error, False
 
         headers = self._headers()
         if offset:
             headers["Range"] = f"bytes={offset}-"
+            if self._validator():
+                headers["If-Range"] = self._validator()
 
+        url = self.url
         try:
-            resp = requests.get(self.url, headers=headers, stream=True,
-                                timeout=(15, 30), allow_redirects=True)
+            resp = self.session.get(url, headers=headers, stream=True,
+                                    timeout=(15, 30), allow_redirects=True)
         except Exception as exc:                 # noqa: BLE001
-            return ERROR, friendly_error(exc)
+            return None, friendly_error(exc), False
 
-        if resp.status_code not in (200, 206):
+        if resp.status_code in (401, 403, 410) and self._refresh_link(url):
             resp.close()
-            return ERROR, f"Server returned HTTP {resp.status_code}"
+            return None, "", True
+        if resp.status_code == 416 and offset:
+            # our .part is longer than the file: start again
+            resp.close()
+            self._truncate_part()
+            return None, "", True
+        if resp.status_code not in (200, 206):
+            code = resp.status_code
+            resp.close()
+            if code in (408, 429, 500, 502, 503, 504):
+                return None, f"Server returned HTTP {code}", False
+            problem = lr.classify_http(code, url, "", resp.headers)
+            return ERROR, (problem.message if problem else f"Server returned HTTP {code}"), False
 
         if offset and resp.status_code == 200:
-            # Server ignored our Range header -> start from scratch.
+            # Server ignored our Range header (or the file changed) -> from scratch.
             offset = 0
+        encoded = (resp.headers.get("Content-Encoding") or "identity").lower() != "identity"
 
-        if not self.total_size:
-            length = resp.headers.get("Content-Length")
-            if length and length.isdigit():
-                self.total_size = int(length) + offset
+        if not self.total_size and not encoded:
+            if resp.status_code == 206:
+                match = re.search(r"/\s*(\d+)\s*$", resp.headers.get("Content-Range", ""))
+                if match:
+                    self.total_size = int(match.group(1))
+            else:
+                length = resp.headers.get("Content-Length")
+                if length and length.isdigit():
+                    self.total_size = int(length)
+        if resp.status_code == 206 and not encoded:
+            self.ranges_ok = True
 
         mode = "r+b" if offset else "wb"
         self.downloaded = offset
@@ -666,19 +814,22 @@ class MultiConnectionDownloader:
 
         last_time = time.time()
         last_bytes = self.downloaded
+        progressed = False
         try:
             with open(self.part_path, mode) as handle:
                 if offset:
                     handle.seek(offset)
+                    handle.truncate()
                 for chunk in resp.iter_content(CHUNK_SIZE):
                     if self._interrupted():
                         resp.close()
                         self.speed = 0
                         self._notify(force=True)
-                        return self._result_when_interrupted()
+                        return (*self._result_when_interrupted(), progressed)
                     if not chunk:
                         continue
                     handle.write(chunk)
+                    progressed = True
                     self.downloaded += len(chunk)
                     if self.limiter:
                         self.limiter.throttle(len(chunk))
@@ -691,11 +842,12 @@ class MultiConnectionDownloader:
                         last_time, last_bytes = now, self.downloaded
                         self._notify(force=True)
         except Exception as exc:                 # noqa: BLE001
-            resp.close()
             self.speed = 0
             if self._interrupted():
-                return self._result_when_interrupted()
-            return ERROR, friendly_error(exc)
+                return (*self._result_when_interrupted(), progressed)
+            if not self.ranges_ok:
+                self._truncate_part()           # can't continue mid-file: start over
+            return None, friendly_error(exc), progressed
         finally:
             try:
                 resp.close()
@@ -704,10 +856,21 @@ class MultiConnectionDownloader:
 
         self.speed = 0
         if self._interrupted():
-            return self._result_when_interrupted()
+            return (*self._result_when_interrupted(), progressed)
 
         if self.total_size and self.downloaded < self.total_size:
             self._notify(force=True)
-            return ERROR, "Connection closed before the file finished"
+            if not self.ranges_ok:
+                self._truncate_part()
+            return None, "Connection closed before the file finished", progressed
 
-        return self._finish()
+        status, error = self._finish()
+        return status, error, progressed
+
+    def _truncate_part(self):
+        try:
+            with open(self.part_path, "wb"):
+                pass
+        except OSError:
+            pass
+        self.downloaded = 0

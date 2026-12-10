@@ -44,7 +44,7 @@ jobs:
 
       - name: Run checks
         run: |
-          python -m compileall -q main.py app_info.py app_updater.py update_dialog.py bundle_self_test.py release_tools.py downloader.py yt_helper.py prepare_build.py windows_startup.py classic_icons.py tests
+          python -m compileall -q main.py app_info.py app_updater.py update_dialog.py bundle_self_test.py release_tools.py downloader.py link_resolver.py browser_resolver.py stream_engine.py yt_helper.py prepare_build.py windows_startup.py classic_icons.py tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s tests -v
 

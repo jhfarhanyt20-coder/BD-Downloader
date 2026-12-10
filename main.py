@@ -32,6 +32,8 @@ from classic_icons import toolbar_icon
 from app_info import APP_DISPLAY_NAME, APP_NAME, APP_VERSION
 import app_updater
 import downloader as engine
+import link_resolver
+import stream_engine
 from update_dialog import AppUpdateDialog
 import windows_startup
 import quiet_notify
@@ -86,6 +88,9 @@ DEFAULT_SETTINGS = {
     "schedule_start": "",
     "schedule_stop": "",
     "queue_complete_action": "none",  # none | exit | sleep | shutdown
+    # pages that need JavaScript to show the real link: ask the Edge/Chrome that is
+    # already installed (hidden, throw-away profile); nothing is downloaded for it
+    "browser_link_resolve": True,
 }
 
 # ---- theme selection (read early so palette constants match) ----
@@ -219,14 +224,8 @@ def sanitize_filename(name):
 
 
 def filename_from_headers(headers):
-    disposition = headers.get("Content-Disposition", "")
-    match = re.search(r"filename\*=UTF-8''([^;]+)", disposition, re.I)
-    if match:
-        return unquote(match.group(1).strip().strip('"'))
-    match = re.search(r'filename="?([^";]+)"?', disposition, re.I)
-    if match:
-        return match.group(1).strip()
-    return ""
+    """Content-Disposition name (RFC 6266 / RFC 5987 filename*, any charset)."""
+    return link_resolver.filename_from_headers(headers)
 
 
 MEDIA_EXTS = EXT_CATEGORY["video"] | EXT_CATEGORY["music"]
@@ -294,28 +293,11 @@ def choose_filename(header_name, given, url_name, ctype=""):
     return chosen
 
 
-def probe_file_info(url, headers):
-    """One tiny ranged request: real file name, format and size of a direct link."""
-    info = {"header_name": "", "url_name": "", "ctype": "", "size": 0}
-    probe = dict(headers or {})
-    probe.setdefault("User-Agent", engine.USER_AGENT)
-    probe["Range"] = "bytes=0-0"
-    probe["Accept-Encoding"] = "identity"
-    try:
-        with requests.get(url, headers=probe, stream=True, timeout=(10, 20),
-                          allow_redirects=True) as resp:
-            info["header_name"] = filename_from_headers(resp.headers)
-            info["url_name"] = unquote(os.path.basename(urlparse(resp.url).path))
-            info["ctype"] = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-            if resp.status_code == 206:
-                match = re.search(r"/\s*(\d+)\s*$", resp.headers.get("Content-Range", ""))
-                if match:
-                    info["size"] = int(match.group(1))
-            else:
-                info["size"] = int(resp.headers.get("Content-Length") or 0)
-    except Exception:                            # noqa: BLE001
-        if not info["url_name"]:
-            info["url_name"] = unquote(os.path.basename(urlparse(url).path))
+def probe_file_info(url, headers, allow_browser=False):
+    """Real file name, format and size of a link: follows redirects and download
+    pages ("starts in 5 seconds", meta refresh...) to the file itself."""
+    info = link_resolver.probe(url, headers, allow_browser=allow_browser,
+                               budget=40 if allow_browser else 20)
     return info
 
 
@@ -1889,22 +1871,10 @@ class VibeDownloaderApp(ctk.CTk):
         self._register_task(task)
 
     def _resolve_and_add(self, url, headers, quality, save_dir, autostart):
-        filename = ""
-        try:
-            probe_headers = dict(headers)
-            probe_headers.setdefault("User-Agent", engine.USER_AGENT)
-            probe_headers["Accept-Encoding"] = "identity"
-            response = requests.get(url, headers=probe_headers, stream=True,
-                                    timeout=(10, 20), allow_redirects=True)
-            try:
-                filename = filename_from_headers(response.headers)
-                if not filename:
-                    filename = os.path.basename(urlparse(response.url).path)
-            finally:
-                response.close()
-        except Exception:                        # noqa: BLE001
+        info = probe_file_info(url, headers)
+        filename = choose_filename(info["header_name"], "", info["url_name"], info["ctype"])
+        if not filename:
             filename = os.path.basename(urlparse(url).path) or "download.bin"
-
         task = self._build_task(url, filename, "file", quality, headers,
                                 save_dir=save_dir, autostart=autostart)
         self.post(lambda: self._register_task(task))
@@ -2047,24 +2017,23 @@ class VibeDownloaderApp(ctk.CTk):
 
     @staticmethod
     def _verify_link(url, headers, filename=""):
-        """Raise ValueError when the app can't download this link itself."""
-        probe = dict(headers)
-        probe.setdefault("User-Agent", engine.USER_AGENT)
-        probe["Range"] = "bytes=0-0"
-        probe["Accept-Encoding"] = "identity"
+        """Raise ValueError when the app can't download this link itself.
+
+        Redirects and simple download pages are followed (no browser here: the
+        extension waits only a few seconds for the answer)."""
+        wants_page = os.path.splitext(filename or "")[1].lower() in (".htm", ".html")
+        if wants_page:
+            return
         try:
-            with requests.get(url, headers=probe, stream=True, timeout=(6, 8),
-                              allow_redirects=True) as resp:
-                status = resp.status_code
-                ctype = (resp.headers.get("Content-Type") or "").lower()
-                disposition = resp.headers.get("Content-Disposition") or ""
+            result, session = link_resolver.resolve(url, headers,
+                                                    deadline=time.time() + 7)
+            session.close()
+        except link_resolver.LinkError as exc:
+            raise ValueError(exc.message) from exc
         except requests.RequestException as exc:
             raise ValueError(engine.friendly_error(exc)) from exc
-        if status >= 400:
-            raise ValueError(f"Server returned HTTP {status} to the app")
-        wants_page = os.path.splitext(filename or "")[1].lower() in (".htm", ".html")
-        if "text/html" in ctype and not wants_page and "attachment" not in disposition.lower():
-            raise ValueError("The link returned a web page (login or expired link)")
+        if result.status >= 400:
+            raise ValueError(f"Server returned HTTP {result.status} to the app")
 
     def api_grab(self, data):
         referrer = data.get("referrer") or ""
@@ -2468,16 +2437,31 @@ class VibeDownloaderApp(ctk.CTk):
                         self._task_paths(task))
                     task.name = os.path.basename(task.save_path)
                 task.limiter = engine.RateLimiter(task.speed_limit)
-                runner = engine.MultiConnectionDownloader(
-                    task.url, task.save_path, connections=self.connections,
-                    headers=task.headers, on_progress=on_progress,
-                    on_segments=on_segments, rate_limiter=task.limiter,
-                    dynamic=True)
+                if stream_engine.is_stream_url(task.url):
+                    # an .m3u8 / .mpd link added as a file: save the video, not the list
+                    runner = stream_engine.StreamDownloader(
+                        task.url, task.save_path, headers=task.headers,
+                        connections=self.connections, on_progress=on_progress,
+                        rate_limiter=task.limiter, ffmpeg=yt_helper.find_ffmpeg(),
+                        quality=task.quality)
+                else:
+                    runner = engine.MultiConnectionDownloader(
+                        task.url, task.save_path, connections=self.connections,
+                        headers=task.headers, on_progress=on_progress,
+                        on_segments=on_segments, rate_limiter=task.limiter,
+                        dynamic=True,
+                        allow_browser=self.settings.get("browser_link_resolve", True))
             task.runner = runner
             status, error = runner.run(stop_event, pause_event)
+            if isinstance(runner, stream_engine.StreamDownloader) and status == engine.COMPLETED:
+                on_file(runner.final_path)
             if (task.kind == "media" and status == engine.ERROR and task.streams
                     and not stop_event.is_set() and not pause_event.is_set()):
                 status, error = self._run_sniffed_streams(
+                    task, error, stop_event, pause_event, on_progress, on_file, on_segments)
+            if (task.kind == "media" and status == engine.ERROR
+                    and not stop_event.is_set() and not pause_event.is_set()):
+                status, error = self._run_engine_fallback(
                     task, error, stop_event, pause_event, on_progress, on_file, on_segments)
         except Exception as exc:                 # noqa: BLE001
             status, error = engine.ERROR, str(exc)
@@ -2620,6 +2604,23 @@ class VibeDownloaderApp(ctk.CTk):
                     on_segments=on_segments, rate_limiter=task.limiter, dynamic=True)
             task.runner = runner
             status, error = runner.run(stop_event, pause_event)
+            if (status == engine.ERROR and stream["kind"] in ("hls", "dash")
+                    and not stop_event.is_set() and not pause_event.is_set()):
+                # yt-dlp could not read the stream: our own HLS / DASH engine
+                path = os.path.join(folder, stem + ".mp4")
+                if os.path.isfile(path):
+                    path = unique_path(path, self._task_paths(task))
+                task.limiter = engine.RateLimiter(task.speed_limit)
+                runner = stream_engine.StreamDownloader(
+                    stream["url"], path, headers=self._stream_headers(task, headers),
+                    connections=self.connections, on_progress=on_progress,
+                    rate_limiter=task.limiter, ffmpeg=yt_helper.find_ffmpeg(),
+                    quality=task.quality)
+                task.runner = runner
+                status, error = runner.run(stop_event, pause_event)
+                if status == engine.COMPLETED:
+                    on_file(runner.final_path)
+                    break
             if status == engine.COMPLETED:
                 if stream["kind"] not in ("hls", "dash"):
                     on_file(task.save_path)
@@ -2627,6 +2628,81 @@ class VibeDownloaderApp(ctk.CTk):
         task.note = ""
         if status == engine.ERROR:
             error = f"{first_error} (the page's own video links failed too: {error})"
+        return status, error
+
+    @staticmethod
+    def _stream_headers(task, headers):
+        """A player loads its streams with the page as Referer and Origin."""
+        out = dict(headers)
+        page = task.headers.get("Referer") or (task.url if not yt_helper.is_raw_media_link(task.url) else "")
+        if page and re.match(r"^https?://", page, re.I):
+            out.setdefault("Referer", page)
+            parsed = urlparse(page)
+            out.setdefault("Origin", f"{parsed.scheme}://{parsed.netloc}")
+        return out
+
+    def _run_engine_fallback(self, task, first_error, stop_event, pause_event,
+                             on_progress, on_file, on_segments):
+        """Last try for a video yt-dlp could not get: a raw .m3u8 / .mpd goes to
+        our stream engine; a page is followed (redirects / download page) and,
+        if it leads to a media file, downloaded with the multi-connection engine.
+        DRM, login, captcha and region blocks give their own clear message."""
+        url = task.url
+        if yt_helper.is_media_url(url) and not stream_engine.is_stream_url(url):
+            return engine.ERROR, first_error     # YouTube & co: yt-dlp's message is best
+        folder = task.save_dir or self.default_save_dir
+        headers = self._stream_headers(task, task.headers)
+        ffmpeg = yt_helper.find_ffmpeg()
+        is_stream = stream_engine.is_stream_url(url)
+        try:
+            if not is_stream:
+                result, session = link_resolver.resolve(
+                    url, headers, allow_browser=False, stop_event=stop_event,
+                    deadline=time.time() + 30)
+                session.close()
+                url = result.url
+                is_stream = bool(stream_engine.stream_kind(url, result.ctype))
+                if not is_stream and not (result.ctype.startswith(("video/", "audio/"))
+                                     or os.path.splitext(urlparse(url).path)[1].lower().lstrip(".")
+                                     in MEDIA_EXTS):
+                    return engine.ERROR, first_error
+        except link_resolver.LinkError as exc:
+            if exc.kind in (link_resolver.PAGE, link_resolver.NETWORK, link_resolver.NOT_FOUND):
+                return engine.ERROR, first_error
+            return engine.ERROR, exc.message
+        stem = self._media_stem(task, force=True) or "video"
+        task.note = "Downloading with BD Downloader's own engine..."
+        task.progress = 0.0
+        task.downloaded = 0
+        task.limiter = engine.RateLimiter(task.speed_limit)
+        if is_stream:
+            path = os.path.join(folder, stem + ".mp4")
+            if os.path.isfile(path):
+                path = unique_path(path, self._task_paths(task))
+            runner = stream_engine.StreamDownloader(
+                url, path, headers=headers, connections=self.connections,
+                on_progress=on_progress, rate_limiter=task.limiter, ffmpeg=ffmpeg,
+                quality=task.quality)
+        else:
+            ext = os.path.splitext(urlparse(url).path)[1].lower()
+            if ext.lstrip(".") not in MEDIA_EXTS:
+                ext = ".mp4"
+            path = os.path.join(folder, stem + ext)
+            if os.path.isfile(path):
+                path = unique_path(path, self._task_paths(task))
+            task.save_path = path
+            runner = engine.MultiConnectionDownloader(
+                task.url, path, connections=self.connections, headers=headers,
+                on_progress=on_progress, on_segments=on_segments,
+                rate_limiter=task.limiter, dynamic=True)
+        task.runner = runner
+        status, error = runner.run(stop_event, pause_event)
+        task.note = ""
+        if status == engine.COMPLETED:
+            on_file(getattr(runner, "final_path", None) or path)
+            return status, ""
+        if status == engine.ERROR:
+            return status, f"{first_error} (own engine: {error})"
         return status, error
 
     # -------------------------------------------------------------- rendering
@@ -3405,20 +3481,8 @@ class VibeDownloaderApp(ctk.CTk):
                 self._show_complete_dialog(task)
 
     def _probe_info_size(self, task, dialog):
-        size = 0
         try:
-            headers = dict(task.headers)
-            headers.setdefault("User-Agent", engine.USER_AGENT)
-            headers["Range"] = "bytes=0-0"
-            with requests.get(task.url, headers=headers, stream=True,
-                              timeout=(10, 20), allow_redirects=True) as resp:
-                if resp.status_code == 206:
-                    match = re.search(r"/\s*(\d+)\s*$",
-                                      resp.headers.get("Content-Range", ""))
-                    if match:
-                        size = int(match.group(1))
-                else:
-                    size = int(resp.headers.get("Content-Length") or 0)
+            size = int(probe_file_info(task.url, task.headers).get("size") or 0)
         except Exception:                        # noqa: BLE001
             return
         if size > 0:
@@ -3890,6 +3954,14 @@ class VibeDownloaderApp(ctk.CTk):
                         text_color=C_TEXT
                         ).pack(anchor="w", pady=6)
 
+        js_var = ctk.BooleanVar(value=bool(self.settings.get("browser_link_resolve", True)))
+        ctk.CTkCheckBox(body, text="Use installed Edge/Chrome (hidden) for download "
+                        "pages that need JavaScript",
+                        variable=js_var,
+                        font=ctk.CTkFont(family="Segoe UI", size=11),
+                        text_color=C_TEXT
+                        ).pack(anchor="w", pady=6)
+
         section("Browser extension")
         port_var = ctk.StringVar(value=str(self.server_port))
         port_row = ctk.CTkFrame(body, fg_color="transparent")
@@ -3996,6 +4068,7 @@ class VibeDownloaderApp(ctk.CTk):
             self.settings["check_updates"] = bool(updates_var.get())
             self.settings["max_retries"] = max(0, int(retry_slider.get()))
             self.settings["show_progress_window"] = bool(pw_var.get())
+            self.settings["browser_link_resolve"] = bool(js_var.get())
             self.settings["theme"] = theme_var.get()
             self.settings["start_with_windows"] = bool(startup_var.get())
             self.settings["start_minimized"] = bool(minimize_var.get())

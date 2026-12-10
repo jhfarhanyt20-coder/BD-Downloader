@@ -30,7 +30,7 @@ datas = [
 ]
 datas += collect_data_files("customtkinter")
 hiddenimports = [
-    "downloader", "yt_helper", "pystray", "pystray._win32",
+    "downloader", "link_resolver", "browser_resolver", "stream_engine", "yt_helper", "pystray", "pystray._win32",
     "PIL", "PIL.Image", "requests", "certifi",
     "windows_startup", "classic_icons",
     "app_info", "app_updater", "update_dialog", "bundle_self_test",

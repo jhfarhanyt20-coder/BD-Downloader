@@ -22,7 +22,7 @@
 Developer machine-এ চালান:
 
 ```bat
-"%LOCALAPPDATA%\VibeDownloaderBuildTools\Python313\python.exe" -m compileall -q main.py app_info.py app_updater.py update_dialog.py bundle_self_test.py release_tools.py downloader.py yt_helper.py prepare_build.py tests
+"%LOCALAPPDATA%\VibeDownloaderBuildTools\Python313\python.exe" -m compileall -q main.py app_info.py app_updater.py update_dialog.py bundle_self_test.py release_tools.py downloader.py link_resolver.py browser_resolver.py stream_engine.py yt_helper.py prepare_build.py tests
 "%LOCALAPPDATA%\VibeDownloaderBuildTools\Python313\python.exe" -m unittest discover -s tests -v
 ```
 

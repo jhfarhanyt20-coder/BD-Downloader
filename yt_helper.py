@@ -535,6 +535,15 @@ def friendly_ytdlp_error(lines, has_ffmpeg):
         return "This video is private or needs a login. Use the extension so cookies are sent."
     if "age" in low and "confirm" in low:
         return "Age-restricted video. Use the extension so your account cookies are sent."
+    if "drm" in low:
+        return ("This video is protected by DRM (copy protection). It cannot be "
+                "downloaded.")
+    if ("geo restrict" in low or "not available in your country" in low
+            or "geo-restrict" in low):
+        return "This video is not available in your country or region."
+    if "captcha" in low:
+        return ("The site asks for a captcha. Open the page in your browser, pass the "
+                "check, then use the extension.")
     if "requested format is not available" in low:
         return ("That quality is not available for this video. "
                 "Use 'Best available' or install FFmpeg from Options.")
