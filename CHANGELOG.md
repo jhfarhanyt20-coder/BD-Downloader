@@ -1,6 +1,6 @@
 # CHANGELOG — BD Downloader (formerly VibeDownloader)
 
-## Unreleased
+## 2.8.0 (2026-12-10)
 - New download engine for links that redirect: every redirect (301/302/303/307/308,
   relative links, http <-> https) is followed with the cookies each step sets, and
   all connections then use the real file link directly.
